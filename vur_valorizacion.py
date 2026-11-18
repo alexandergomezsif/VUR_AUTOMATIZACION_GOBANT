@@ -100,6 +100,15 @@ MAX_FOLIOS_SEGURIDAD = 300
 # unas 300 consultas del cupo y 5 minutos para terminar igual en "revisión incompleta".
 # Por encima de este número no se suben una por una y se pide revisión manual.
 MAX_MATRICES_POR_FOLIO = 40
+# Margen de la fecha límite. Un proyecto distribuye la contribución sobre los predios como
+# figuran en catastro, que se actualiza por ciclos de varios años (la Ley 14 de 1983 fija
+# periodos de 5 años); así, un lote segregado poco antes del proyecto puede seguir en catastro
+# como parte de su mayor extensión, y el gravamen se inscribe en el folio de la matriz.
+# Caso real (18/11/2026): 018-0043686 (Peñol), abierto el 14/04/1989, siete semanas antes de la
+# resolución 49 del 06/06/1989; la funcionaria halló la valorización en la mayor extensión
+# 018-0002225 y el programa no subía por la regla de la fecha. Por eso solo se deja de subir
+# cuando el folio se abrió más de MARGEN_CATASTRO_ANIOS años antes de la fecha límite.
+MARGEN_CATASTRO_ANIOS = 10
 # Si la revisión no se puede completar (tope de seguridad o una matriz sin
 # respuesta), el estado queda "NO GRAVADA - REVISION INCOMPLETA".
 ESTADO_INCOMPLETO = "NO GRAVADA - REVISION INCOMPLETA"
@@ -146,11 +155,11 @@ COLUMNAS_EXCEL = COLUMNAS_VISIBLES + [c for c in COLUMNAS_SALIDA if c not in COL
 
 # Versión de las reglas de análisis. Se escribe en cada fila del Excel para saber
 # con qué reglas se obtuvo cada resultado.
-VERSION_APLICATIVO = "2026.11.18-1"
+VERSION_APLICATIVO = "2026.11.18-2"
 # Versión de las REGLAS de análisis. Se cambia solo cuando cambia cómo se clasifica una
 # matrícula; así los resultados guardados en el histórico con reglas anteriores no se
 # reutilizan y se vuelven a consultar. Los cambios de pantalla no la modifican.
-VERSION_REGLAS = "2026.11.18-1"
+VERSION_REGLAS = "2026.11.18-2"
 
 # Confiabilidad de cada resultado:
 #   ALTA    -> todo lo que sustenta el estado viene explícito en VUR.
@@ -910,6 +919,13 @@ def mensaje_corto(error):
 # ---------------------------------------------------------------------------
 
 
+def restar_anios(fecha, anios):
+    try:
+        return fecha.replace(year=fecha.year - anios)
+    except ValueError:   # 29 de febrero
+        return fecha.replace(year=fecha.year - anios, day=28)
+
+
 def revisar_cadena(api, circulo, numero, db_inicial, fecha_limite, log=lambda m: None):
     """Determina si la matrícula tiene o tuvo valorización, subiendo por sus matrices.
 
@@ -917,8 +933,8 @@ def revisar_cadena(api, circulo, numero, db_inicial, fecha_limite, log=lambda m:
     Recorre las matrices por niveles (todas las del nivel 1, luego las del
     nivel 2...) sin tope de niveles. Una rama se deja de subir solo cuando:
       - el folio no tiene matriz, o
-      - el folio se abrió en o antes de la fecha límite del municipio (ningún
-        proyecto pudo inscribirse en un folio anterior a él), o
+      - el folio se abrió más de MARGEN_CATASTRO_ANIOS años antes de la fecha límite
+        del municipio, o
       - ya se encontró la anotación de valorización.
     MAX_FOLIOS_SEGURIDAD solo evita un recorrido descontrolado; si se alcanza,
     el resultado se marca como revisión incompleta.
@@ -997,10 +1013,15 @@ def revisar_cadena(api, circulo, numero, db_inicial, fecha_limite, log=lambda m:
         matrices = db.get("matriculasMatriz") or []
         if not matrices:
             continue
-        if fecha_limite and apertura and apertura <= fecha_limite and not cancelacion_previa:
-            notas.append(f"{etiqueta}: folio abierto el {apertura:%d/%m/%Y}, en o antes de la fecha límite "
-                         f"{fecha_limite:%d/%m/%Y}; no se suben sus matrices")
+        corte = restar_anios(fecha_limite, MARGEN_CATASTRO_ANIOS) if fecha_limite else None
+        if corte and apertura and apertura <= corte and not cancelacion_previa:
+            notas.append(f"{etiqueta}: folio abierto el {apertura:%d/%m/%Y}, más de {MARGEN_CATASTRO_ANIOS} años antes "
+                         f"de la fecha límite {fecha_limite:%d/%m/%Y}; no se suben sus matrices")
             continue
+        if fecha_limite and apertura and apertura <= fecha_limite and not cancelacion_previa:
+            notas.append(f"{etiqueta}: folio abierto el {apertura:%d/%m/%Y}, antes de la fecha límite "
+                         f"{fecha_limite:%d/%m/%Y} pero dentro del margen de {MARGEN_CATASTRO_ANIOS} años: se revisa "
+                         "su mayor extensión (el proyecto pudo gravarla con los datos de catastro anteriores)")
         if len(matrices) > MAX_MATRICES_POR_FOLIO:
             notas.append(f"{etiqueta}: tiene {len(matrices)} matrículas matriz (englobe); no se revisan una por una "
                          "para no agotar el cupo diario de VUR: revisión manual")
@@ -4527,6 +4548,12 @@ class App:
             elif a.get("ente_evidencia"):
                 notas.append(f"Anotación {a['nro']} de {r['matricula']}: departamental porque su resolución es la "
                              f"del proyecto {a['ente_evidencia']} de la Gobernación")
+            f_anot = parsear_fecha(a["fecha"])
+            f_apertura = parsear_fecha(registro.get("Fecha_Apertura_Folio"))
+            if r["nivel"] and f_anot and f_apertura and f_anot > f_apertura:
+                motivos.append(f"Anotación {a['nro']} inscrita en la mayor extensión {r['matricula']} el {a['fecha']}, "
+                               f"después de abrirse este folio ({f_apertura:%d/%m/%Y}): verificar si el proyecto "
+                               "cobijó este predio")
             if tipo_valorizacion(a) == "dudosa":
                 motivos.append(f"Anotación {a['nro']}: código de valorización no reconocido ({_codigo(a['especificacion']) or 'sin código'})")
             textos.append(f"{r['matricula']} - {a['texto']}{marca}")
@@ -5097,6 +5124,29 @@ def ejecutar_autopruebas():
         def test_sin_matriz_ni_direccion(self):
             r = consultar({"017-1": self._db(direccion="")}, {}, "017", "1")
             self.assertEqual(r["Direccion_Inmueble"], "SIN DIRECCIÓN EN VUR")
+
+    class MayorExtension181126(unittest.TestCase):
+        """018-0043686 (Peñol): folio abierto el 14/04/1989, siete semanas antes de la resolución 49
+        del 06/06/1989; la valorización está en la mayor extensión 018-0002225. Datos de anotación
+        y aperturas de las matrices son de prueba (no se tienen los reales)."""
+
+        def test_sube_a_la_mayor_extension_dentro_del_margen(self):
+            val = an(9, "15-11-1989", "430 GRAVAMEN DE VALORIZACION (GRAVAMEN)", ["DE: DEPARTAMENTO DE ANTIOQUIA", "A: TITULAR FICTICIO X"])
+            db = {"018-43686": dict(db_basico("PENOL", "14/04/1989", ["018-20000"]), circulo="018", numeroMatricula="43686"),
+                  "018-20000": dict(db_basico("PENOL", "10/03/1983", ["018-2225"]), circulo="018", numeroMatricula="20000"),
+                  "018-2225": dict(db_basico("PENOL", "02/01/1972"), circulo="018", numeroMatricula="2225")}
+            ej = {"018-43686": {"textoAnotaciones": [COMPRA]}, "018-20000": {"textoAnotaciones": [COMPRA]},
+                  "018-2225": {"textoAnotaciones": [COMPRA, val]}}
+            r = consultar(db, ej, "018", "43686")
+            self.assertEqual((r["Estado"], r["Matricula_Con_Anotacion"], r["Nivel_Matriz"]), ("GRAVADA", "018-2225", 2))
+            self.assertIn("después de abrirse este folio (14/04/1989)", r["Motivos_Revision"])
+            self.assertIn("dentro del margen", r["Notas_Proceso"])
+
+        def test_folio_muy_anterior_a_la_fecha_limite_no_sube(self):
+            db = {"018-1": dict(db_basico("PENOL", "02/01/1975", ["018-9"]), circulo="018", numeroMatricula="1")}
+            r = consultar(db, {"018-1": {"textoAnotaciones": [COMPRA]}}, "018", "1")
+            self.assertEqual((r["Estado"], r["Folios_Revisados"]), ("NO GRAVADA", 1))
+            self.assertIn("más de 10 años antes", r["Notas_Proceso"])
 
     class TipoPredio(unittest.TestCase):
         def test_zona_desde_la_referencia_catastral(self):
