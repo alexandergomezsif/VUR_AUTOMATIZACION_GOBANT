@@ -117,7 +117,7 @@ ESTADO_FOLIO_NO_ACTIVO = "FOLIO NO ACTIVO"
 COLUMNAS_SALIDA = [
     "Matricula_Original", "Matricula_Limpia",
     "Propietario", "Total_Propietarios", "Tipo_Identificacion", "Numero_Identificacion",
-    "Propietarios_Actuales",
+    "Propietarios_Actuales", "Participacion_Propietarios",
     "Direccion_Inmueble", "Matricula_VUR", "Referencia_Catastral", "Departamento", "Municipio",
     "Nupre", "Tipo_Predio", "Estado_Folio", "Fecha_Apertura_Folio", "Matriculas_Matriz",
     "Clasificacion_Municipio", "Proyectos_Municipio", "Fecha_Limite_Revision",
@@ -135,7 +135,8 @@ COLUMNAS_SALIDA = [
 COLUMNAS_VISIBLES = [
     "Matricula_Original", "Resultado", "Confiabilidad", "Motivos_Revision", "Estado", "Ente_Valorizacion",
     "Matricula_Con_Anotacion", "Nivel_Matriz", "Matricula_Cancelacion", "Propietario_Gravado",
-    "Propietarios_Actuales", "Municipio", "Direccion_Inmueble", "Tipo_Predio", "Propietario", "Tipo_Identificacion",
+    "Propietarios_Actuales", "Participacion_Propietarios", "Municipio", "Direccion_Inmueble", "Tipo_Predio",
+    "Propietario", "Tipo_Identificacion",
     "Numero_Identificacion",
     "Observaciones", "Afectaciones_Valorizacion", "Valorizacion_Otros_Entes", "Cadena_Revisada",
     "Folios_Revisados", "Intentos",
@@ -145,11 +146,11 @@ COLUMNAS_EXCEL = COLUMNAS_VISIBLES + [c for c in COLUMNAS_SALIDA if c not in COL
 
 # Versión de las reglas de análisis. Se escribe en cada fila del Excel para saber
 # con qué reglas se obtuvo cada resultado.
-VERSION_APLICATIVO = "2026.11.12-3"
+VERSION_APLICATIVO = "2026.11.18-1"
 # Versión de las REGLAS de análisis. Se cambia solo cuando cambia cómo se clasifica una
 # matrícula; así los resultados guardados en el histórico con reglas anteriores no se
 # reutilizan y se vuelven a consultar. Los cambios de pantalla no la modifican.
-VERSION_REGLAS = "2026.11.12-1"
+VERSION_REGLAS = "2026.11.18-1"
 
 # Confiabilidad de cada resultado:
 #   ALTA    -> todo lo que sustenta el estado viene explícito en VUR.
@@ -757,6 +758,127 @@ def extraer_campos(db):
         "Fecha_Apertura_Folio": db.get("fechaAperturaFolio") or "",
         "Matriculas_Matriz": ", ".join(db.get("matriculasMatriz") or []),
     }
+
+
+RE_PORCENTAJE = re.compile(r"(?<![\d.,'])(\d{1,3}(?:[.,]\d{1,4})?)\s*%")
+
+
+def porcentaje_en_texto(texto):
+    """'... -EL 40%' -> 40.0; '33,34 %' -> 33.34. None si no hay un porcentaje válido (0 < x <= 100)."""
+    m = RE_PORCENTAJE.search(texto or "")
+    if not m:
+        return None
+    valor = float(m.group(1).replace(",", "."))
+    return valor if 0 < valor <= 100 else None
+
+
+def _formato_pct(valor):
+    return f"{valor:.2f}".rstrip("0").rstrip(".") + "%"
+
+
+def participacion(propietarios):
+    """Participación de cada propietario a partir de [(nombre, porcentaje o None)].
+
+    - Si VUR trae el porcentaje (campo o texto del nombre), se usa: «(VUR)».
+    - Si algunos lo traen y otros no, el resto hasta 100 % se reparte por igual entre los que no:
+      «(deducido: resto hasta 100 %)».
+    - Si ninguno lo trae y hay varios, se presumen partes iguales: «(presunto: partes iguales;
+      VUR no indica %)». Es una presunción: el título de adquisición puede fijar otras cuotas.
+    - Si los porcentajes de VUR no suman 100 %, se avisa."""
+    props = [(n, p) for n, p in propietarios if n]
+    if not props:
+        return ""
+    if len(props) == 1:
+        nombre, pct = props[0]
+        if not pct or abs(pct - 100) <= 0.1:
+            return f"{nombre}: 100% (único propietario)"
+        return (f"{nombre}: {_formato_pct(pct)} (VUR) · VUR solo lista a este propietario; el otro "
+                f"{_formato_pct(100 - pct)} no aparece: verificar")
+    conocidos = [p for _, p in props if p]
+    faltan = [n for n, p in props if not p]
+    partes = []
+    if not conocidos:
+        cuota = 100 / len(props)
+        return (f"Presunto: partes iguales, {_formato_pct(cuota)} cada uno ({len(props)} propietarios; VUR no indica %"
+                " — verificar en el título)")
+    resto = 100 - sum(conocidos)
+    for nombre, pct in props:
+        if pct:
+            partes.append(f"{nombre}: {_formato_pct(pct)} (VUR)")
+        elif resto > 0.01:
+            partes.append(f"{nombre}: {_formato_pct(resto / len(faltan))} (deducido: resto hasta 100%)")
+        else:
+            partes.append(f"{nombre}: sin % en VUR")
+    texto = "; ".join(partes)
+    total = sum(conocidos) + (resto if faltan and resto > 0.01 else 0)
+    if abs(total - 100) > 0.1:
+        texto += (f" · los porcentajes suman {_formato_pct(total)}: VUR no lista a todos los copropietarios o hay "
+                  "cuotas sin registrar; verificar")
+    return texto
+
+
+def _nombre_corto(texto):
+    """Nombre sin documento ni marca de titular, para la columna de participación."""
+    t = limpiar_persona(texto)
+    t = re.sub(r"\s*\((CC|NIT|TI|CE|PA|C[ÉE]DULA[^)]*|NIT[^)]*)[^)]*\)", "", t)
+    t = re.sub(r"\s*\[(titular|dominio incompleto)\]", "", t)
+    t = re.sub(r"[\s\-]*(?:\bEL\b|\bLA\b|\bDEL\b)?\s*" + RE_PORCENTAJE.pattern, "", t)   # "-EL 40%"
+    t = re.sub(r"\bC\.\s*C\.?\s*[\d'.,]+\.?%?", "", t)    # "C.C. 32'327.124.%" escrito dentro del nombre
+    t = re.sub(r"\(\s*\)", "", t)
+    return re.sub(r"[\s\-]+$", "", re.sub(r"\s+", " ", t)).strip(" -")
+
+
+def completar_datos_predio(registro, api, circulo, numero):
+    """Completa lo que VUR no trae en los datos básicos, para TODAS las matrículas (gravadas o no):
+    propietarios actuales (desde el estado jurídico), participación (%) y dirección (desde la
+    matriz, marcada). Lo deducido queda señalado en el propio texto y en Notas_Proceso."""
+    notas = []
+    db = api.datos_basicos(circulo, numero) or {}
+    props = db.get("propietarios") or []
+    if props:
+        lista = [(_nombre_corto(p.get("nombre") or ""), _pct_propietario(p)) for p in props]
+    else:
+        lista = []
+        ej = api.estado_juridico(circulo, numero)   # en caché si ya se consultó; si no, 1 consulta
+        anotaciones = [parsear_anotacion(t) for t in (ej or {}).get("textoAnotaciones") or []]
+        personas, nro_adq = propietarios_en_fecha(anotaciones)
+        if personas and not registro.get("Propietarios_Actuales"):
+            registro["Propietarios_Actuales"] = "; ".join(limpiar_persona(x) for x in personas) + \
+                f" (según anotación {nro_adq} del estado jurídico; datos básicos no trae propietarios)"
+            registro["Propietario"] = limpiar_persona(personas[0])
+            registro["Total_Propietarios"] = len(personas)
+            notas.append("Propietarios actuales tomados del estado jurídico (datos básicos no los trae)")
+        lista = [(_nombre_corto(x), porcentaje_en_texto(x)) for x in personas]
+        if not personas and not registro.get("Propietarios_Actuales"):
+            registro["Propietarios_Actuales"] = "Sin propietarios en VUR (ni en datos básicos ni en el estado jurídico)"
+    registro["Participacion_Propietarios"] = participacion(lista)
+
+    if not (registro.get("Direccion_Inmueble") or "").strip():
+        matrices = db.get("matriculasMatriz") or []
+        texto = "SIN DIRECCIÓN EN VUR"
+        if matrices:
+            partes = separar_matricula(matrices[0])
+            db_matriz = api.datos_basicos(*partes) if partes else None   # en caché si ya se subió por la matriz
+            direccion = re.sub(r"\s+", " ", (db_matriz or {}).get("direccion") or "").strip()
+            if direccion:
+                texto += f" · la matriz {matrices[0]} registra: {direccion}"
+                notas.append(f"Dirección: VUR no la trae para este folio; se muestra la de la matriz {matrices[0]}")
+        registro["Direccion_Inmueble"] = texto
+    if notas:
+        registro["Notas_Proceso"] = "; ".join(x for x in [registro.get("Notas_Proceso") or ""] + notas if x)
+    return registro
+
+
+def _pct_propietario(p):
+    pct = p.get("porcentajeParticipacion")
+    if pct not in (None, ""):
+        try:
+            valor = float(str(pct).replace("%", "").replace(",", ".").strip())
+            if 0 < valor <= 100:
+                return valor
+        except ValueError:
+            pass
+    return porcentaje_en_texto(p.get("nombre") or "")
 
 
 LIMITE_CELDA_EXCEL = 32000  # Excel admite 32.767 caracteres por celda.
@@ -2045,7 +2167,7 @@ def exportar_excel(registros, ruta, duracion=""):
               "Propietarios_Actuales": 45, "Propietario_Gravado": 40, "Notas_Proceso": 50,
               "Proyectos_Municipio": 45, "Motivos_Revision": 55, "Afectaciones_Valorizacion": 60,
               "Resultado": 46, "Estado": 22, "Propietario": 28, "Municipio": 18, "Direccion_Inmueble": 30,
-              "Tipo_Predio": 16}
+              "Tipo_Predio": 16, "Participacion_Propietarios": 40}
     for i, col in enumerate(COLUMNAS_EXCEL, 1):
         ws.column_dimensions[get_column_letter(i)].width = anchos.get(col, max(12, len(col) + 2))
         # Los textos largos (anotaciones completas, cadena...) no se ajustan: harían filas
@@ -2140,6 +2262,7 @@ COLUMNAS_REVISION = [  # (columna de resultados o None, encabezado, ancho)
     ("Detalle_Valorizacion", "Anotación de valorización", 60),
     ("Valorizacion_Otros_Entes", "Valorización de otros entes (informativa)", 45),
     ("Propietario_Gravado", "Propietario gravado", 35), ("Propietarios_Actuales", "Propietarios actuales", 35),
+    ("Participacion_Propietarios", "Participación (%)", 30),
     (None, "Veredicto del revisor", 14), (None, "Observación del revisor", 45),
     (None, "Revisado por", 18), (None, "Fecha de revisión", 12),
 ]
@@ -3745,6 +3868,7 @@ class App:
                               ("Motivos_Revision", "Por qué requiere revisión"),
                               ("Segunda_Pasada", "Segunda pasada"),
                               ("Propietarios_Actuales", "Propietarios actuales"),
+                              ("Participacion_Propietarios", "Participación de cada propietario"),
                               ("Propietario_Gravado", "Propietario gravado"),
                               ("Detalle_Valorizacion", "Anotación de valorización"),
                               ("Observaciones", "Anotaciones completas"),
@@ -4291,6 +4415,16 @@ class App:
         return registro
 
     def _consultar(self, cliente, circulo, numero, registro):
+        """Consulta la valorización y, sea cual sea el resultado, completa los datos del predio."""
+        registro = self._consultar_valorizacion(cliente, circulo, numero, registro)
+        if registro.get("Estado") not in ("SIN DATOS EN VUR", "ERROR"):
+            try:
+                completar_datos_predio(registro, cliente, circulo, numero)
+            except (KeyError, ValueError, TypeError, AttributeError) as e:   # un dato raro no tumba la consulta
+                self.log_hilo(f"{circulo}-{numero}: no se pudieron completar los datos del predio ({e})")
+        return registro
+
+    def _consultar_valorizacion(self, cliente, circulo, numero, registro):
         registro["Fecha_Consulta"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
         registro["Version_Aplicativo"] = VERSION_APLICATIVO
         db = cliente.datos_basicos(circulo, numero)
@@ -4402,14 +4536,6 @@ class App:
         for a in r["cancelaciones"]:
             textos.append(f"{folio_canc} - {a['texto']}")
             detalle.append(f"{folio_canc} anotación {a['nro']} del {a['fecha']}: {a['especificacion']}")
-        if not registro.get("Propietarios_Actuales"):
-            personas, nro_adq = propietarios_en_fecha(r["anotaciones_inicial"])
-            if personas:
-                registro["Propietarios_Actuales"] = "; ".join(limpiar_persona(p) for p in personas) + \
-                    f" (según anotación {nro_adq} del estado jurídico; datos básicos no trae propietarios)"
-                registro["Propietario"] = limpiar_persona(personas[0])
-                registro["Total_Propietarios"] = len(personas)
-                notas.append("Propietarios actuales tomados del estado jurídico (datos básicos no los trae)")
         if r["estado"] == "NO GRAVADA":
             notas.append("NO ESTÁ GRAVADA EN VUR")
         elif r["estado"] == ESTADO_INCOMPLETO:
@@ -4924,6 +5050,53 @@ def ejecutar_autopruebas():
             ej["025-5759"] = {"textoAnotaciones": [COMPRA, self.GRAV_6]}
             r = consultar(db, ej, "025", "41332")
             self.assertEqual((r["Estado"], v.conclusion(r)[:26]), ("GRAVADA", "VALORIZADA (DEPARTAMENTAL)"))
+
+    class DatosPredio181126(unittest.TestCase):
+        """Pedido del 18/11/2026: dirección, municipio, propietario actual y % para TODAS las matrículas."""
+
+        def test_porcentajes(self):
+            self.assertEqual(v.porcentaje_en_texto("OLGA ISAZA (CC 1) -EL 40%"), 40.0)
+            self.assertEqual(v.porcentaje_en_texto("X 33,34 %"), 33.34)
+            self.assertIsNone(v.porcentaje_en_texto("GALLEGO C.C. 32'327.124.%"))   # número de cédula, no %
+            self.assertIsNone(v.porcentaje_en_texto("SIN PORCENTAJE"))
+            self.assertEqual(v.participacion([("A", None)]), "A: 100% (único propietario)")
+            self.assertIn("Presunto: partes iguales, 25% cada uno", v.participacion([(n, None) for n in "ABCD"]))
+            t = v.participacion([("A", 40.0), ("B", 60.0)])
+            self.assertEqual(t, "A: 40% (VUR); B: 60% (VUR)")
+            t = v.participacion([("A", 50.0), ("B", None), ("C", None)])
+            self.assertEqual(t, "A: 50% (VUR); B: 25% (deducido: resto hasta 100%); C: 25% (deducido: resto hasta 100%)")
+            self.assertIn("suman 66.67%: VUR no lista a todos", v.participacion([("A", 33.34), ("B", 33.33)]))
+            self.assertIn("el otro 80% no aparece", v.participacion([("A", 20.0)]))
+            self.assertEqual(v._nombre_corto("MARIA RESTREPO C.C. 32'327.124.% X"), "MARIA RESTREPO")
+            self.assertEqual(v._nombre_corto("INVERSORA JF S.A.S. ( ) X"), "INVERSORA JF S.A.S.")
+
+        def _db(self, **extra):
+            base = dict(db_basico("LA UNION"), circulo="017", numeroMatricula="1", estadoFolio="ACTIVO")
+            base.update(extra)
+            return base
+
+        def test_municipio_no_gravado_igual_trae_propietarios_y_direccion(self):
+            # 000 (no se analiza valorización) y sin propietarios ni dirección en datos básicos
+            db = {"017-1": self._db(propietarios=[], direccion="", matriculasMatriz=["017-9"]),
+                  "017-9": self._db(direccion="LOTE LA ESPERANZA VEREDA X")}
+            ej = {"017-1": {"textoAnotaciones": [COMPRA]}}
+            r = consultar(db, ej, "017", "1")
+            self.assertEqual(r["Estado"], "NO GRAVADA")
+            self.assertIn("TITULAR FICTICIO", r["Propietarios_Actuales"])
+            self.assertEqual(r["Participacion_Propietarios"], "TITULAR FICTICIO: 100% (único propietario)")
+            self.assertEqual(r["Direccion_Inmueble"], "SIN DIRECCIÓN EN VUR · la matriz 017-9 registra: LOTE LA ESPERANZA VEREDA X")
+            self.assertIn("se muestra la de la matriz 017-9", r["Notas_Proceso"])
+
+        def test_porcentaje_de_vur_en_datos_basicos(self):
+            props = [{"nombre": "OLGA ISAZA -EL 40%", "numeroDocumento": "1", "titular": "X"},
+                     {"nombre": "JUAN ARANGO", "numeroDocumento": "2", "titular": "X", "porcentajeParticipacion": "60"}]
+            r = consultar({"017-1": self._db(propietarios=props, direccion="CL 1 # 2-3")}, {}, "017", "1")
+            self.assertEqual(r["Participacion_Propietarios"], "OLGA ISAZA: 40% (VUR); JUAN ARANGO: 60% (VUR)")
+            self.assertEqual(r["Direccion_Inmueble"], "CL 1 # 2-3")
+
+        def test_sin_matriz_ni_direccion(self):
+            r = consultar({"017-1": self._db(direccion="")}, {}, "017", "1")
+            self.assertEqual(r["Direccion_Inmueble"], "SIN DIRECCIÓN EN VUR")
 
     class TipoPredio(unittest.TestCase):
         def test_zona_desde_la_referencia_catastral(self):
