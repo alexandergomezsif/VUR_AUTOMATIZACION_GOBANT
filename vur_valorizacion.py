@@ -99,7 +99,10 @@ MAX_FOLIOS_SEGURIDAD = 300
 # cada una: el 27/10/2026 la 018-0063397 (folio 018-51493, más de 300 matrices) gastó
 # unas 300 consultas del cupo y 5 minutos para terminar igual en "revisión incompleta".
 # Por encima de este número no se suben una por una y se pide revisión manual.
-MAX_MATRICES_POR_FOLIO = 40
+MAX_MATRICES_POR_FOLIO = 100
+# El tope de 40 dejó sin revisar el englobe 020-225598 (41 matrices) de la 020-0237753, cuya
+# valorización estaba en la matriz 020-0027629 (20/11/2026). Con 100, un englobe así cuesta
+# unas 2 consultas por matriz; por encima se pide revisión manual y se listan las matrices.
 # Margen de la fecha límite. Un proyecto distribuye la contribución sobre los predios como
 # figuran en catastro, que se actualiza por ciclos de varios años (la Ley 14 de 1983 fija
 # periodos de 5 años); así, un lote segregado poco antes del proyecto puede seguir en catastro
@@ -110,8 +113,10 @@ MAX_MATRICES_POR_FOLIO = 40
 # cuando el folio se abrió más de MARGEN_CATASTRO_ANIOS años antes de la fecha límite.
 MARGEN_CATASTRO_ANIOS = 10
 # Si la revisión no se puede completar (tope de seguridad o una matriz sin
-# respuesta), el estado queda "NO GRAVADA - REVISION INCOMPLETA".
-ESTADO_INCOMPLETO = "NO GRAVADA - REVISION INCOMPLETA"
+# respuesta), el estado queda "REVISION INCOMPLETA". Antes era "NO GRAVADA - REVISION
+# INCOMPLETA" y se leía como "no gravada" (020-0237753, 20/11/2026: la valorización estaba en
+# una matriz sin revisar).
+ESTADO_INCOMPLETO = "REVISION INCOMPLETA"
 # Si el folio de la matrícula consultada no está ACTIVO en VUR (p. ej. CERRADO), no se
 # genera paz y salvo: no se consulta el estado jurídico ni las matrices (ahorra tiempo y
 # cupo). Solo aplica a la matrícula consultada: las matrices suelen estar cerradas porque
@@ -131,7 +136,8 @@ COLUMNAS_SALIDA = [
     "Nupre", "Tipo_Predio", "Estado_Folio", "Fecha_Apertura_Folio", "Matriculas_Matriz",
     "Clasificacion_Municipio", "Proyectos_Municipio", "Fecha_Limite_Revision",
     "Estado", "Ente_Valorizacion", "Confiabilidad", "Motivos_Revision", "Segunda_Pasada",
-    "Matricula_Con_Anotacion", "Nivel_Matriz", "Detalle_Valorizacion", "Propietario_Gravado",
+    "Matricula_Con_Anotacion", "Nivel_Matriz", "Detalle_Valorizacion", "Valorizacion_Folio_Cerrado",
+    "Propietario_Gravado",
     "Matricula_Cancelacion", "Observaciones", "Afectaciones_Valorizacion", "Valorizacion_Otros_Entes",
     "Cadena_Revisada", "Folios_Revisados", "Notas_Proceso", "Intentos", "Fecha_Consulta", "Version_Aplicativo",
     "Fuente", "Funcionario", "Equipo",
@@ -155,11 +161,11 @@ COLUMNAS_EXCEL = COLUMNAS_VISIBLES + [c for c in COLUMNAS_SALIDA if c not in COL
 
 # Versión de las reglas de análisis. Se escribe en cada fila del Excel para saber
 # con qué reglas se obtuvo cada resultado.
-VERSION_APLICATIVO = "2026.11.18-2"
+VERSION_APLICATIVO = "2026.11.20-1"
 # Versión de las REGLAS de análisis. Se cambia solo cuando cambia cómo se clasifica una
 # matrícula; así los resultados guardados en el histórico con reglas anteriores no se
 # reutilizan y se vuelven a consultar. Los cambios de pantalla no la modifican.
-VERSION_REGLAS = "2026.11.18-2"
+VERSION_REGLAS = "2026.11.20-1"
 
 # Confiabilidad de cada resultado:
 #   ALTA    -> todo lo que sustenta el estado viene explícito en VUR.
@@ -947,6 +953,7 @@ def revisar_cadena(api, circulo, numero, db_inicial, fecha_limite, log=lambda m:
     cancelaciones, matricula_cancelacion, cadena, niveles y notas.
     """
     cola = deque([(circulo, numero, db_inicial, 0)])
+    pendientes = []   # matrices que no se pudieron revisar (se informan para la revisión manual)
     municipio_consulta = ((db_inicial or {}).get("municipio") or {}).get("nombre") or ""
     vistos = {f"{circulo}-{numero}"}
     cadena, notas = [], []
@@ -1024,7 +1031,9 @@ def revisar_cadena(api, circulo, numero, db_inicial, fecha_limite, log=lambda m:
                          "su mayor extensión (el proyecto pudo gravarla con los datos de catastro anteriores)")
         if len(matrices) > MAX_MATRICES_POR_FOLIO:
             notas.append(f"{etiqueta}: tiene {len(matrices)} matrículas matriz (englobe); no se revisan una por una "
-                         "para no agotar el cupo diario de VUR: revisión manual")
+                         "para no agotar el cupo diario de VUR: revisión manual de estas matrices: "
+                         + ", ".join(matrices))
+            pendientes.extend(matrices)
             incompleta = True
             continue
         if not apertura and not aviso_sin_fecha:
@@ -1040,6 +1049,7 @@ def revisar_cadena(api, circulo, numero, db_inicial, fecha_limite, log=lambda m:
             if m in vistos:
                 continue
             if folios + len(cola) >= MAX_FOLIOS_SEGURIDAD:
+                pendientes.extend(x for x in matrices if x not in vistos)
                 notas.append(f"Tope de seguridad de {MAX_FOLIOS_SEGURIDAD} folios alcanzado; "
                              f"sin revisar: {', '.join(x for x in matrices if x not in vistos)}")
                 incompleta = True
@@ -1053,6 +1063,7 @@ def revisar_cadena(api, circulo, numero, db_inicial, fecha_limite, log=lambda m:
             db_m = api.datos_basicos(*partes) or api.datos_basicos(*partes)  # un reintento
             if not db_m:
                 notas.append(f"Matriz {m}: VUR no devolvió datos (dos intentos); no se pudo revisar")
+                pendientes.append(m)
                 incompleta = True
                 continue
             cola.append((partes[0], partes[1], db_m, nivel + 1))
@@ -1061,7 +1072,9 @@ def revisar_cadena(api, circulo, numero, db_inicial, fecha_limite, log=lambda m:
         canc_folio, canc = cancelacion_previa
         notas.append("No se encontró el gravamen original en las matrices revisadas")
         return resultado("GRAVAMEN CANCELADO", "", (), canc, canc_folio)
-    return resultado(ESTADO_INCOMPLETO if incompleta else "NO GRAVADA")
+    final = resultado(ESTADO_INCOMPLETO if incompleta else "NO GRAVADA")
+    final["pendientes"] = list(dict.fromkeys(pendientes))
+    return final
 
 
 # ---------------------------------------------------------------------------
@@ -2102,7 +2115,7 @@ CONCLUSIONES = {
     "GRAVADA": "VALORIZADA ({tipo})",
     "GRAVAMEN CANCELADO": "VALORIZADA Y CANCELADA ({tipo})",
     "NO GRAVADA": "NO VALORIZADA (DEPARTAMENTAL NI INVIAS)",
-    ESTADO_INCOMPLETO: "NO SE HALLÓ VALORIZACIÓN, PERO LA REVISIÓN DE MATRICES QUEDÓ INCOMPLETA",
+    ESTADO_INCOMPLETO: "SIN DETERMINAR: FALTÓ REVISAR MATRICES (puede estar valorizada)",
     "SIN DATOS EN VUR": "NO SE PUDO CONSULTAR (VUR SIN DATOS)",
     "ERROR": "NO SE PUDO CONSULTAR (ERROR)",
     ESTADO_FOLIO_NO_ACTIVO: "FOLIO NO ACTIVO: NO SE GENERA PAZ Y SALVO",
@@ -2123,6 +2136,10 @@ def conclusion(reg):
                   else f" · anotación en la matriz {folio} (nivel {nivel})")
     if invias and estado in ("GRAVADA", "GRAVAMEN CANCELADO"):
         texto += " · paz y salvo INVIAS (otro tipo)"
+    if estado == ESTADO_FOLIO_NO_ACTIVO and reg.get("Detalle_Valorizacion"):
+        cerrado = reg.get("Valorizacion_Folio_Cerrado") or ""
+        texto += (" · SUS ANOTACIONES REGISTRAN VALORIZACIÓN " + tipo
+                  + (" Y CANCELACIÓN" if cerrado == "GRAVAMEN CANCELADO" else "") + " (ver detalle)")
     otros = reg.get("Valorizacion_Otros_Entes") or ""
     if otros:
         texto += " · además hay valorización municipal (informativa)"
@@ -4489,7 +4506,36 @@ class App:
                                                  "genera paz y salvo; no se consultó el estado jurídico ni las "
                                                  "matrices"]),
             )
-            self.log_hilo(f"{circulo}-{numero}: folio {campos.get('Estado_Folio')} -> no se consulta valorización")
+            self.log_hilo(f"{circulo}-{numero}: folio {campos.get('Estado_Folio')} -> se leen sus anotaciones (informativo)")
+            # Los funcionarios consultan folios cerrados cuando son la matriz de otro (020-0027629,
+            # 20/11/2026): sin leer sus anotaciones, no veían la valorización. 1 consulta más.
+            ej = cliente.estado_juridico(circulo, numero)
+            anotaciones = [parsear_anotacion(t) for t in (ej or {}).get("textoAnotaciones") or []]
+            etiqueta_folio = f"{circulo}-{numero}"
+            analisis, otras = separar_por_ente(analizar_folio(anotaciones))
+            textos, detalle = [], []
+            for a in list(analisis["valorizacion"]) + list(analisis["cancelaciones"]):
+                marca = f" [cancelada por la anotación {a['cancelada_por']}]" if a.get("cancelada_por") else ""
+                textos.append(f"{etiqueta_folio} - {a['texto']}{marca}")
+                detalle.append(f"{etiqueta_folio} anotación {a['nro']} del {a['fecha']}: {a['especificacion']}{marca}"
+                               f" [{ente_valorizacion(a)}]")
+            if detalle:
+                entes = {ente_valorizacion(a) for a in list(analisis["valorizacion"]) + list(analisis["cancelaciones"])}
+                registro.update(
+                    Ente_Valorizacion=", ".join("NACIONAL (INVIAS)" if e == ENTE_NACIONAL else e
+                                                for e in (ENTE_DEPARTAMENTAL, ENTE_NACIONAL, ENTE_DESCONOCIDO)
+                                                if e in entes),
+                    Matricula_Con_Anotacion=etiqueta_folio, Nivel_Matriz=0,
+                    Detalle_Valorizacion="\n".join(detalle),
+                    Observaciones=recortar("\n\n".join(textos)),
+                    Valorizacion_Folio_Cerrado=analisis["estado"],
+                )
+                registro["Notas_Proceso"] += (f"; sus anotaciones registran valorización ({analisis['estado']}): se "
+                                              "informa porque este folio puede ser la matriz de otros")
+            if otras:
+                registro["Valorizacion_Otros_Entes"] = "\n".join(
+                    f"{etiqueta_folio} anotación {a['nro']} del {a['fecha']}: {a['especificacion']} [{ente}]"
+                    for a, ente in otras)
             return dict(registro)
 
         if estado_mpio in ESTADOS_SIN_CONSULTA:
@@ -4566,8 +4612,11 @@ class App:
         if r["estado"] == "NO GRAVADA":
             notas.append("NO ESTÁ GRAVADA EN VUR")
         elif r["estado"] == ESTADO_INCOMPLETO:
-            notas.append("No se halló valorización, pero la revisión de matrices quedó incompleta: verificar manualmente")
-            motivos.append("Revisión de matrices incompleta")
+            notas.append("No se halló valorización en lo revisado, pero faltaron matrices: puede estar valorizada")
+            pendientes = r.get("pendientes") or []
+            motivos.append("Revisión de matrices incompleta" + (
+                f": revisar a mano {len(pendientes)} matrices ({', '.join(pendientes[:15])}"
+                + (", …" if len(pendientes) > 15 else "") + ")" if pendientes else ""))
         if r["estado"] == "GRAVAMEN CANCELADO" and not r["valorizacion"]:
             motivos.append("Se halló la cancelación pero no el gravamen original")
         entes = {ente_valorizacion(a) for a in list(r["valorizacion"]) + list(r["cancelaciones"])}
@@ -5148,6 +5197,43 @@ def ejecutar_autopruebas():
             self.assertEqual((r["Estado"], r["Folios_Revisados"]), ("NO GRAVADA", 1))
             self.assertIn("más de 10 años antes", r["Notas_Proceso"])
 
+    class Englobe201126(unittest.TestCase):
+        """020-0237753 (Rionegro): el englobe 020-225598 tiene 41 matrices; con el tope de 40 no se
+        revisaban y el estado "NO GRAVADA - REVISION INCOMPLETA" se leía como no gravada. La
+        valorización estaba en la matriz 020-0027629 (folio CERRADO). Anotaciones de prueba."""
+        VAL = an(5, "20-10-1988", "430 GRAVAMEN DE VALORIZACION (GRAVAMEN)", ["DE: DEPARTAMENTO DE ANTIOQUIA", "A: TITULAR FICTICIO X"])
+
+        def _cadena(self, n_matrices):
+            matrices = ["020-27629"] + [f"020-9{k:04d}" for k in range(1, n_matrices)]
+            db = {"020-237753": dict(db_basico("RIONEGRO", "09/10/2023", ["020-225598"]), circulo="020", numeroMatricula="237753"),
+                  "020-225598": dict(db_basico("RIONEGRO", "17/08/2022", matrices), circulo="020", numeroMatricula="225598"),
+                  "020-27629": dict(db_basico("RIONEGRO", "17/08/1988"), circulo="020", numeroMatricula="27629", estadoFolio="CERRADO")}
+            for m in matrices[1:]:
+                db[m] = dict(db_basico("RIONEGRO", "01/01/1980"), circulo="020", numeroMatricula=m[4:])
+            ej = {k: {"textoAnotaciones": [COMPRA]} for k in db}
+            ej["020-27629"] = {"textoAnotaciones": [COMPRA, self.VAL]}
+            return db, ej
+
+        def test_englobe_de_41_matrices_se_revisa(self):
+            db, ej = self._cadena(41)
+            r = consultar(db, ej, "020", "237753")
+            self.assertEqual((r["Estado"], r["Matricula_Con_Anotacion"], r["Nivel_Matriz"]), ("GRAVADA", "020-27629", 2))
+
+        def test_englobe_muy_grande_lista_las_matrices_pendientes(self):
+            db, ej = self._cadena(v.MAX_MATRICES_POR_FOLIO + 1)
+            r = consultar(db, ej, "020", "237753")
+            self.assertEqual(r["Estado"], "REVISION INCOMPLETA")
+            self.assertIn("SIN DETERMINAR", v.conclusion(r))
+            self.assertIn("revisar a mano 101 matrices (020-27629", r["Motivos_Revision"])
+
+        def test_folio_cerrado_consultado_muestra_su_valorizacion(self):
+            db, ej = self._cadena(1)
+            r = consultar(db, ej, "020", "27629")
+            self.assertEqual(r["Estado"], v.ESTADO_FOLIO_NO_ACTIVO)
+            self.assertEqual(r["Matricula_Con_Anotacion"], "020-27629")
+            self.assertIn("430 GRAVAMEN DE VALORIZACION", r["Detalle_Valorizacion"])
+            self.assertIn("SUS ANOTACIONES REGISTRAN VALORIZACIÓN DEPARTAMENTAL (ver detalle)", v.conclusion(r))
+
     class TipoPredio(unittest.TestCase):
         def test_zona_desde_la_referencia_catastral(self):
             self.assertEqual(v.zona_catastral("054000001000000020428000000000"), "RURAL")   # 017-45587 (La Unión)
@@ -5384,12 +5470,14 @@ def ejecutar_autopruebas():
     class FolioNoActivo(unittest.TestCase):
         """Pedido del 28/10/2026: si el folio no está activo no se genera paz y salvo."""
 
-        def test_cerrado_no_consulta_estado_juridico(self):
+        def test_cerrado_lee_solo_sus_anotaciones(self):
+            # Desde el 20/11/2026 se leen sus anotaciones (informativo), pero no se suben sus matrices.
             db = dict(db_basico("BELLO"), estadoFolio="CERRADO")
             r = consultar({"008-1": db}, {"008-1": {"textoAnotaciones": [COMPRA, VAL_430]}}, "008", "1")
             self.assertEqual((r["Estado"], r["Confiabilidad"]), (v.ESTADO_FOLIO_NO_ACTIVO, "ALTA"))
             self.assertEqual(r["Cadena_Revisada"], "")             # no se revisó nada más
             self.assertIn("NO SE GENERA PAZ Y SALVO", v.conclusion(r))
+            self.assertIn("SUS ANOTACIONES REGISTRAN VALORIZACIÓN", v.conclusion(r))
 
         def test_activo_o_sin_dato_si_se_consulta(self):
             for estado in ("ACTIVO", ""):
