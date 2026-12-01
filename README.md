@@ -74,7 +74,7 @@ segundos (y lo anota en el registro del proceso).
 
 Si VUR muestra el folio como **TRASLADADO**, el resultado es **«TRASLADO DE CÍRCULO REGISTRAL: REVISAR
 A FONDO»**, con la matrícula actual cuando está en las listas de traslados (Concordia 004→005,
-Betania 005→004, Anzá 035→024; Caucasia 037→015 por regla de mismo número). Si la conoce, el
+Betania 005→004, Anzá 035→024, Carmen de Viboral 018→020; Caucasia 037→015 por regla de mismo número). Si la conoce, el
 programa también analiza la matrícula actual (columna *Resultado_Matricula_Actual*). Una matrícula
 que se abrió por traslado se revisa junto con su folio anterior. Las listas se actualizan con
 `python desarrollo/generar_traslados.py "carpeta de los archivos"`; esos archivos no se suben al

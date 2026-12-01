@@ -3,7 +3,7 @@
 Uso:
     python desarrollo/generar_traslados.py "carpeta con los archivos de traslados"
 
-Lee los archivos que entregó el área (Concordia, Betania, Anzá; ver nombres abajo), escribe en esa
+Lee los archivos que entregó el área (Concordia, Betania, Anzá, Carmen de Viboral; ver nombres abajo), escribe en esa
 misma carpeta «Traslados_circulos_registrales.xlsx» (un libro, una hoja por traslado, mismas columnas)
 y reemplaza el bloque TRASLADOS_COMPRIMIDO de vur_valorizacion.py.
 Los archivos fuente NO se suben al repositorio: el de Anzá trae nombres y documentos de propietarios
@@ -63,6 +63,25 @@ def lista_simple(archivo, municipio):
     return filas, raras
 
 
+def lista_numerica(archivo, c_origen, c_destino, municipio):
+    """Formato "MATRICULA DESTINO | MATRICULA ORIGEN | FICHA | RADICADO" con solo números (sin círculo):
+    los círculos salen del nombre del archivo."""
+    s = xlrd.open_workbook(D + archivo).sheet_by_index(0)
+    encabezado = [str(x).strip().upper() for x in s.row_values(0)]
+    if encabezado[:2] != ["MATRICULA DESTINO", "MATRICULA ORIGEN"]:
+        sys.exit(f"{archivo}: no tiene el formato esperado (MATRICULA DESTINO, MATRICULA ORIGEN): {encabezado}")
+    filas = []
+    for r in range(1, s.nrows):
+        v = s.row_values(r)
+        if not isinstance(v[0], float) or not isinstance(v[1], float):
+            continue
+        extra = "; ".join(f"{n}: {int(x) if isinstance(x, float) else x}" for n, x in (("Ficha", v[2]), ("Radicado", v[3])) if str(x).strip())
+        filas.append(dict(ant=(c_origen, int(v[1])), act=(c_destino, int(v[0])), fecha=None, tipo="CAMBIO DE CÍRCULO",
+                          municipio=municipio, norma="", obs=extra, fuente=archivo))
+    return filas
+
+
+carmen = lista_numerica("TRASLADO CARMEN DE VIBORAL 018 - RIONEGRO 020.xls", "018", "020", "CARMEN DE VIBORAL")
 conc, rc = lista_simple("TRASLADO CONCORDIA 004 - CIUDAD BOLIVAR 005.xls", "CONCORDIA")
 bet, rb = lista_simple("TRASLADO BETANIA 004 - CIUDAD BOLIVAR 005.xls", "BETANIA")
 
@@ -96,14 +115,14 @@ for r in range(5, s.nrows):
 
 # duplicados de matrícula anterior con destinos distintos
 dup = collections.defaultdict(set)
-for f in conc + bet + anza:
+for f in conc + bet + anza + carmen:
     if f["ant"]:
         dup[fmt(f["ant"])].add(fmt(f["act"]) if f["act"] else "?")
 for k in dup:
     if len(dup[k]) > 1:
         dup[k].discard("?")   # una fila incompleta y otra con destino: vale el destino
 conflictos = {k: sorted(v) for k, v in dup.items() if len(v) > 1}
-print(json.dumps({"concordia": len(conc), "betania": len(bet), "anza": len(anza), "excluidas_anza": excluidas,
+print(json.dumps({"carmen": len(carmen), "concordia": len(conc), "betania": len(bet), "anza": len(anza), "excluidas_anza": excluidas,
                   "raras_betania": rb, "raras_concordia": rc, "anza_sin_destino": sum(1 for f in anza if not f["act"]),
                   "conflictos": len(conflictos), "ej_conflictos": list(conflictos.items())[:5]}, default=str, indent=1))
 
@@ -155,10 +174,7 @@ ws = hoja("Caucasia 037-015", "Traslado CAUCASIA: círculo 037 → círculo 015 
 ws["A5"] = "Regla de la fuente (Word): «Caucasia (015) cambió de círculo registral por Yarumal (037) el resto de la matrícula queda igual.»"
 ws["A6"] = "Cómo se aplica: 037-NNNNNNN → 015-NNNNNNN (mismo número). Ejemplo: 037-0012345 → 015-0012345."
 ws["A7"] = "Solo para predios de Caucasia: el círculo 037 sigue existiendo para sus demás municipios."
-ws = hoja("Carmen Viboral 018-020", "Traslado CARMEN DE VIBORAL: círculo 018 → círculo 020 (Rionegro) — LISTA PENDIENTE", [])
-ws["A5"] = ("El archivo «TRASLADO CARMEN DE VIBORAL 018 - RIONEGRO 020.xls» recibido es IDÉNTICO byte a byte al de Concordia "
-            "(004→005): no trae las matrículas 018→020. Hay que pedir el archivo correcto.")
-ws["A5"].font = Font(bold=True, color="B3261E")
+hoja("Carmen Viboral 018-020", "Traslado CARMEN DE VIBORAL: círculo 018 (Marinilla) → círculo 020 (Rionegro)", carmen)
 
 res["A1"] = "Traslados de círculo registral"
 res["A1"].font = Font(bold=True, size=14, color=VERDE)
@@ -182,7 +198,9 @@ res.append(["Anza 035-024", "035", "024", len(anza), "No indicada en la fuente",
             f"Se excluyeron {sum(excluidas.values())} filas de otros círculos que no son traslados"])
 res.append(["Caucasia 037-015", "037", "015", "Regla", "No indicada", "Mismo número", "",
             "Sin lista: «el resto de la matrícula queda igual»"])
-res.append(["Carmen Viboral 018-020", "018", "020", 0, "", "", "", "PENDIENTE: el archivo recibido es una copia del de Concordia"])
+res.append(["Carmen Viboral 018-020", "018", "020", len(carmen), "No indicada en la fuente", "Cambio de círculo", "",
+            "Lista completa. La fuente trae solo números (sin círculo); los círculos 018 y 020 salen del nombre del "
+            "archivo. Corrige el archivo recibido antes, que era una copia del de Concordia"])
 for row in res.iter_rows(min_row=4, max_row=8):
     for c in row:
         c.alignment = Alignment(wrap_text=True, vertical="top")
@@ -191,7 +209,7 @@ res["A11"] = "Las matrículas van con 7 dígitos (035-0002472), igual que en el 
 wb.save(OUT + "Traslados_circulos_registrales.xlsx")
 
 mapa = {}
-for f in conc + bet + anza:
+for f in conc + bet + anza + carmen:
     if f["ant"]:
         k = fmt(f["ant"])
         destino = " o ".join(conflictos[k]) if k in conflictos else (fmt(f["act"]) if f["act"] else "")
